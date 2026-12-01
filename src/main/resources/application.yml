@@ -3,17 +3,99 @@ spring:
     name: foodsndrinks
   profiles:
     active: ${SPRING_PROFILES_ACTIVE:dev} # Change to 'prod' when deploying to a real server
+  config:
+    # Secret cho môi trường local nằm trong file .env (git-ignore, mẫu ở .env.example) ở thư mục chạy app.
+    # Biến môi trường của hệ điều hành / container vẫn được ưu tiên hơn giá trị trong .env.
+    import: optional:file:.env[.properties]
+  # Pool connection (URL/tài khoản theo profile). Thread nền có thể giữ connection cùng lúc — dashboard-* (4) + outbox-*
+  # (2) + listener JMS (7: email, Slack, DLQ đơn hàng, WebSocket đơn mới, WebSocket đổi trạng thái, import Excel, DLQ
+  # import Excel) + sched-* (2) = 15 — không được quá nửa pool (config/ConnectionBudgetCheck, vượt thì app không khởi
+  # động), nửa còn lại cho request web. Kho session HTTP có pool riêng (app.session.pool-size, mặc định 10). Nhiều
+  # instance: số instance × (maximum-pool-size + app.session.pool-size) < max_connections của MySQL (mặc định 151 → tối
+  # đa 3 instance; cần nhiều hơn thì tăng max_connections). minimum-idle: không giữ sẵn cả pool khi rảnh.
+  datasource:
+    hikari:
+      maximum-pool-size: 30
+      minimum-idle: 5
+  # Session HTTP lưu trong MySQL (Spring Session JDBC) — mọi instance dùng chung, không cần load balancer sticky.
+  # Timeout và cờ cookie vẫn lấy từ server.servlet.session.* bên dưới.
+  session:
+    jdbc:
+      # Bảng SPRING_SESSION / SPRING_SESSION_ATTRIBUTES do Flyway tạo (V20261128120000) — không để Spring Session tự tạo
+      initialize-schema: never
+      # Xoá session hết hạn mỗi phút, trên mọi instance (một câu DELETE theo EXPIRY_TIME, chạy trùng vô hại — không ShedLock)
+      cleanup-cron: "0 * * * * *"
+  servlet:
+    multipart:
+      # Áp dụng mọi profile (prod trước đây dùng mặc định của Spring). Ảnh sản phẩm/avatar: tối đa 5MB/file, 25MB/request
+      max-file-size: 5MB
+      max-request-size: 25MB
+  task:
+    # Mọi executor tạo từ ThreadPoolTaskExecutorBuilder (config/AsyncConfig) khi tắt app chờ task đang chạy + trong hàng
+    # đợi tối đa 30s rồi mới dừng (mặc định của Spring Boot: dừng ngay, bỏ task trong hàng đợi). Kích thước từng pool:
+    # app.async.*. Task trong hàng đợi bộ nhớ vẫn mất nếu process bị kill -9 (JMS/Outbox ở giai đoạn 5 giải quyết).
+    execution:
+      shutdown:
+        await-termination: true
+        await-termination-period: 30s
+    # Pool của @Scheduled (mặc định 1 thread: job chậm làm trễ mọi job khác)
+    scheduling:
+      pool:
+        size: 2
+      thread-name-prefix: sched-
+      shutdown:
+        await-termination: true
+        await-termination-period: 30s
+  # Graceful shutdown (server.shutdown=graceful là mặc định của Spring Boot 4): khi bị load balancer rút ra/rolling
+  # deploy, Tomcat ngừng nhận request mới và chờ request đang chạy tối đa thời gian này. Container phải được cho đủ thời
+  # gian dừng (docker-compose: stop_grace_period của service app).
+  lifecycle:
+    timeout-per-shutdown-phase: 30s
+  # JMS với ActiveMQ Artemis (config/JmsConfig, config/ArtemisEmbeddedConfig).
+  # - embedded (mặc định — dev, test): broker chạy trong JVM, chỉ nối in-VM (không mở port), không lưu message ra đĩa.
+  # - native: broker riêng (service artemis của compose, prod). Phải tắt CẢ embedded.enabled: Boot 4 tạo broker embedded
+  #   theo embedded.enabled, không xét mode (sai cặp thì app không khởi động).
+  artemis:
+    mode: ${ARTEMIS_MODE:embedded}
+    # Timeout kết nối/gọi broker: broker chết thì gửi message báo lỗi sau vài giây thay vì treo thread (OWASP A10)
+    broker-url: tcp://${ARTEMIS_HOST:localhost}:${ARTEMIS_PORT:61616}?connectTimeoutMillis=5000&callTimeout=10000
+    user: ${ARTEMIS_USER:}
+    password: ${ARTEMIS_PASSWORD:}
+    embedded:
+      enabled: ${ARTEMIS_EMBEDDED_ENABLED:true}
+      persistent: false
+  jms:
+    listener:
+      # Listener ném exception → rollback → broker giao lại; quá số lần thì vào DLQ (artemis/broker.properties)
+      session:
+        transacted: true
+      min-concurrency: 1
+      max-concurrency: 3
+  # SOAP (Spring-WS — config/WebServiceConfig): MessageDispatcherServlet ở /ws (= SoapProperties.PATH, filter chain riêng
+  # trong SecurityConfig; khác /ws-stomp của WebSocket). WSDL: /ws/foodsndrinks.wsdl.
+  webservices:
+    path: /ws
+    servlet:
+      init:
+        # Địa chỉ service trong WSDL lấy theo scheme/host/port của request tải WSDL (đúng cả sau reverse proxy)
+        transformWsdlLocations: true
   mail:
     host: ${MAIL_HOST:sandbox.smtp.mailtrap.io}
     port: ${MAIL_PORT:587}
-    username: ${MAIL_USERNAME}
-    password: ${MAIL_PASSWORD}
+    # Không đặt secret thật làm giá trị mặc định — khai báo trong .env hoặc biến môi trường
+    username: ${MAIL_USERNAME:}
+    password: ${MAIL_PASSWORD:}
     properties:
       mail:
         smtp:
           auth: true
           starttls:
             enable: true
+          # Mặc định của JavaMail là chờ vô hạn. Email đơn hàng gửi trên thread listener JMS (giữ connection DB của
+          # notification_logs trong lúc gửi): SMTP treo thì lỗi sau vài giây và broker giao lại message
+          connectiontimeout: 5000
+          timeout: 10000
+          writetimeout: 10000
 
   # Social login (see login.html "Đăng nhập bằng..." buttons). Client id/secret come from each
   # provider's developer console — set the real values via env vars before going live; the
@@ -59,8 +141,170 @@ spring:
 
 server:
   port: 8080 # Default port
+  servlet:
+    session:
+      timeout: 30m # Session không hoạt động quá 30 phút thì hết hạn (remember-me vẫn đăng nhập lại được)
+      cookie:
+        # Spring Session mặc định đặt tên cookie là SESSION — giữ tên JSESSIONID như trước khi chuyển kho session
+        # (logout xoá cookie theo tên này: SecurityConfig#webSecurityFilterChain)
+        name: JSESSIONID
+        http-only: true   # JS không đọc được JSESSIONID
+        same-site: lax    # Không gửi kèm request POST/iframe từ site khác (thêm một lớp ngoài CSRF token)
+        # Chỉ gửi qua HTTPS. Dev (http://localhost) để false; prod mặc định true (application-prod.yml)
+        secure: ${SESSION_COOKIE_SECURE:false}
+
+# Secret/thời hạn đặt theo profile (application-dev.yml / application-prod.yml). iss/aud không phải secret: token chỉ
+# hợp lệ khi khớp cả hai — đổi giá trị làm mọi token đã cấp hết hiệu lực.
+jwt:
+  issuer: ${JWT_ISSUER:foodsndrinks}
+  audience: ${JWT_AUDIENCE:foodsndrinks-api}
+
+logging:
+  level:
+    # Cảnh báo "Global AuthenticationManager configured with an AuthenticationProvider bean" là chủ ý: bean
+    # LoginAttemptAwareAuthenticationProvider (SecurityConfig) thay provider Spring tự tạo để chống brute-force
+    # Ngoặc vuông: tên logger có '$', không bọc thì Spring Boot bỏ ký tự này khi bind key của map
+    "[org.springframework.security.config.annotation.authentication.configuration.InitializeUserDetailsBeanManagerConfigurer$InitializeUserDetailsManagerConfigurer]": ERROR
+    # Audit của broker Artemis embedded: ở INFO ghi MỌI message gửi/nhận/ack kèm toàn bộ property (kể cả giá trị do bên
+    # gửi tự đặt như _type) → log phình theo số message và chứa dữ liệu bên gửi. Sự kiện cần thiết đã do app ghi
+    # (consumer, DLQ listener). Broker riêng (native) có cấu hình log của chính nó.
+    org.apache.activemq.audit: WARN
+    # StompSubProtocolHandler tự ghi ERROR cho MỖI frame STOMP bị từ chối (trừ CONNECT/SUBSCRIBE) trước khi gọi
+    # StompErrorHandler, không giới hạn: một message 8 KB nhồi ~1.000 frame SEND rỗng = ~1.000 dòng ERROR, handshake lại
+    # liên tục là đẩy log cũ ra khỏi trần dung lượng. Frame lỗi chỉ được ghi qua StompErrorHandler (tối đa 5 dòng/user/phút).
+    # Đổi lại: lỗi parse frame chỉ còn dòng WARN của StompErrorHandler (tên exception, không stack trace).
+    # Ngoặc kép: YAML 1.1 đọc OFF trần thành boolean false.
+    org.springframework.web.socket.messaging.StompSubProtocolHandler: "OFF"
 
 app:
+  # Pool connection riêng của kho session HTTP (config/SessionStoreConfig, config/properties/SessionStoreProperties):
+  # ghi session xảy ra giữa lúc render, khi thread request đang giữ một connection của pool chính (Open Session in View)
+  # — chung một pool thì nhiều request cùng lúc sẽ giữ-và-chờ lẫn nhau.
+  session:
+    pool-size: ${SESSION_POOL_SIZE:10}
+    connection-timeout: 5s
+  # SOAP (config/properties/SoapProperties)
+  soap:
+    # Body tối đa của một request tới /ws/** (1KB–1MB). Lớn hơn → 400, ngừng đọc ở giới hạn. Request hợp lệ chỉ vài trăm byte.
+    max-request-size: 64KB
+    # SOAP CLIENT: dịch vụ tỷ giá bên ngoài (hợp đồng xsd/exchange-rate.xsd) — dashboard admin hiện doanh thu quy đổi USD.
+    # service/soap/ExchangeRateService giữ tỷ giá trong bộ nhớ; job nền làm mới, request không bao giờ gọi SOAP.
+    exchange-rate:
+      # Để trống = TẮT tính năng (app không gọi đi đâu, dashboard không nhắc tới tỷ giá). Chỉ http/https.
+      # Local: http://localhost:8080/ws (endpoint mock của chính app) + tài khoản của một user đã đăng ký
+      url: ${SOAP_EXCHANGE_RATE_URL:}
+      # HTTP Basic của dịch vụ. Không đặt mật khẩu thật làm giá trị mặc định — khai báo trong .env / biến môi trường
+      username: ${SOAP_EXCHANGE_RATE_USERNAME:}
+      password: ${SOAP_EXCHANGE_RATE_PASSWORD:}
+      connect-timeout: 3s
+      read-timeout: 3s
+      cache-ttl: 10m           # dùng tỷ giá đã lấy trong 10 phút; quá 2 × giá trị này mà chưa lấy lại được → "không có tỷ giá"
+      retry-after-failure: 1m  # sau một lần lỗi, chờ bấy lâu mới gọi lại
+      refresh-initial-delay: 15s  # job nền: lượt đầu sau khi app khởi động
+      refresh-interval: 30s       # job nền: chu kỳ kiểm tra "đã tới lúc lấy lại chưa" (không phải chu kỳ gọi SOAP)
+      mock-endpoint:
+        # Endpoint tỷ giá GIẢ do chính app phục vụ ở /ws (cũng cần HTTP Basic). Mặc định tắt; dev bật; prod luôn tắt
+        enabled: ${SOAP_MOCK_ENDPOINT_ENABLED:false}
+  cors:
+    # Origin (đầy đủ scheme://host[:port], cách nhau bởi dấu phẩy) được gọi /api/** từ trình duyệt. Rỗng = chỉ same-origin.
+    # Không chấp nhận '*' (app không khởi động).
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:}
+  # WebSocket/STOMP (config/WebSocketConfig, config/properties/WebSocketProperties)
+  websocket:
+    # Origin (scheme://host[:port], cách nhau bởi dấu phẩy) được mở WebSocket /ws-stomp. Rỗng = chỉ same-origin.
+    # Prod bắt buộc khai báo origin public (config/WebSocketOriginCheck). Không chấp nhận '*'.
+    allowed-origins: ${WEBSOCKET_ALLOWED_ORIGINS:}
+    # Chu kỳ đóng các kết nối đang mở của tài khoản bị khoá/đổi role hoặc session HTTP đã kết thúc
+    revalidate-interval: ${WEBSOCKET_REVALIDATE_INTERVAL:60s}
+    # Heartbeat STOMP hai chiều — idle timeout của load balancer phải > 2 lần giá trị này
+    heartbeat: 10s
+    # Chống DoS: số SUBSCRIBE tối đa mỗi kết nối (trang thật dùng 1; SUBSCRIBE trùng đích luôn bị từ chối) và số kết nối
+    # tối đa mỗi user trên một instance (≈ số tab). Vượt → frame ERROR / đóng kết nối.
+    max-subscriptions-per-session: 5
+    max-connections-per-user: 10
+  # Định danh instance khi chạy nhiều instance sau load balancer: in trong mỗi dòng log, là field service.node.name
+  # của audit.log, và (profile prod) là tên thư mục log riêng logs/<instance-id>/ để các instance không ghi chung file.
+  # Ngoài prod mặc định lấy hostname (chỉ dùng để in trong log). Prod bắt buộc đặt INSTANCE_ID cố định cho từng instance
+  # (application-prod.yml + config/InstanceIdCheck), vì hostname của container đổi mỗi lần tạo lại.
+  instance-id: ${INSTANCE_ID:${HOSTNAME:${COMPUTERNAME:local}}}
+  jms:
+    # File broker properties áp lên broker embedded, theo thứ tự (file sau ghi đè khoá trùng). Broker riêng (native) nạp
+    # cùng file artemis/broker.properties bằng `artemis run --properties` (docker-compose.yaml)
+    embedded-broker-properties:
+      - classpath:artemis/broker.properties
+  # Transactional Outbox (config/properties/OutboxProperties, bảng outbox_messages): message ghi cùng transaction với đơn,
+  # gửi ngay sau commit; gửi lỗi (broker chết) thì job OutboxRelayJob gửi lại mỗi poll-interval. Quá max-attempts lần →
+  # FAILED + log ERROR (đặt lại bằng tay — README, mục Messaging).
+  outbox:
+    poll-interval: 1m     # chu kỳ job; broker sống lại thì bản ghi kẹt được gửi trong ≤ 1 chu kỳ
+    retry-delay: 30s      # chờ tối thiểu trước lần thử sau, phải ≤ poll-interval
+    max-attempts: 5
+    batch-size: 100       # số bản ghi tối đa mỗi lần job chạy
+    retention: 7d         # bản ghi SENT cũ hơn thì bị xoá
+    unknown-type-grace: 1h  # loại message instance không biết (rolling deploy) được hoãn không tính lần thử trong 1h
+                            # kể từ lúc ghi; quá hạn (không instance nào biết — rollback) → tính lần thử → FAILED
+  dashboard:
+    # Cache dữ liệu biểu đồ /admin/dashboard/charts trong bộ nhớ mỗi instance (service/DashboardChartCache): mọi dashboard
+    # đang mở tải lại sau mỗi sự kiện đơn hàng → một lần tính cho tất cả. Bị xoá ngay khi instance nhận sự kiện đơn hàng;
+    # TTL chỉ giới hạn độ trễ của thay đổi không có sự kiện (đổi tên sản phẩm). 0s = tắt.
+    chart-cache-ttl: 30s
+  # Excel import/export — Apache POI (config/properties/ExcelProperties, service/excel)
+  excel:
+    export:
+      # Số dòng dữ liệu tối đa của một file export. Bộ lọc khớp nhiều hơn → báo lỗi, không tạo file
+      max-rows: 50000
+    # Import sản phẩm từ .xlsx (trang /admin/products/import): upload tạo một lần import (bảng import_jobs) + message
+    # trên queue JMS excel.import, consumer xử lý nền. Vượt giới hạn nào dưới đây thì cả file bị từ chối
+    import:
+      max-rows: 1000              # số dòng dữ liệu (không tính dòng tiêu đề)
+      max-file-size: 5MB          # phải ≤ spring.servlet.multipart.max-file-size (lớn hơn → app không khởi động)
+      max-uncompressed-size: 20MB # tổng dung lượng sau khi giải nén file .xlsx (zip) — chống zip bomb
+      max-errors: 200             # số lỗi dòng tối đa được lưu/hiển thị (tổng số lỗi vẫn được đếm)
+      # Thư mục giữ file đang chờ xử lý — KHÔNG nằm trong UPLOAD_DIR (public tại /uploads/**; app không khởi động nếu
+      # lồng nhau), file bị xoá khi lần import kết thúc. Nhiều instance: mọi instance mount CÙNG một thư mục dùng chung
+      dir: ${EXCEL_IMPORT_DIR:./import-tmp}
+      max-active-jobs-per-user: 3 # số lần import chưa xong tối đa của một admin
+      # Lần import chưa kết thúc sau khoảng này → đánh dấu thất bại; file tạm cũ hơn 2 lần khoảng này → xoá
+      stale-after: 30m
+  # Thread pool (config/properties/AsyncProperties). Hàng đợi đầy và đã đủ max-size: notification chạy task trên thread gọi
+  # (CallerRunsPolicy); dashboard từ chối (AbortPolicy) → /admin trả 503; outbox bỏ task (job gửi lại).
+  async:
+    notification:      # notify-*: executor @Async mặc định (Slack/email đơn hàng chạy trên listener JMS, không ở đây)
+      core-size: 2
+      max-size: 4
+      queue-capacity: 100
+    dashboard:         # dashboard-*: truy vấn thống kê song song. Mỗi thread giữ 1 connection → max-size ≤ nửa pool Hikari
+                       # (spring.datasource.hikari.maximum-pool-size), vượt thì app không khởi động
+      core-size: 4
+      max-size: 4
+      queue-capacity: 50
+      timeout: 10s     # quá thời gian (hoặc 1 truy vấn lỗi, hoặc pool đầy) thì /admin trả 503
+    outbox:            # outbox-*: gửi bản ghi outbox ngay sau commit. Đầy thì BỎ task (job outbox gửi lại), không chạy
+                       # trên thread request. Mỗi thread giữ 1 connection lúc gửi → tính vào ConnectionBudgetCheck
+      core-size: 1
+      max-size: 2
+      queue-capacity: 100
+  security:
+    # Chống brute-force (form + API). Bộ đếm nằm trong bảng attempt_limits (dùng chung giữa các instance, key băm HMAC
+    # bằng app.security.attempt-limits.key-secret — đặt theo profile). Trong window (tính từ lần thử đầu tiên, >= 1s),
+    # vượt ngưỡng phạm vi nào thì khoá phạm vi đó lock-duration (>= 1s):
+    # - max-failures: cặp (IP, tên đăng nhập); cũng là số lần sai mật khẩu hiện tại khi đổi mật khẩu (→ đăng xuất)
+    # - max-failures-per-ip: mọi tên đăng nhập từ một IP (IPv6: mạng /64) — chặn password spraying
+    # - max-failures-per-account: một tài khoản từ mọi IP — chặn tấn công phân tán (cao để khó khoá tài khoản người khác)
+    login-attempts:
+      max-failures: 5
+      max-failures-per-ip: 20
+      max-failures-per-account: 50
+      window: 15m
+      lock-duration: 15m
+    # Số lần gửi form đăng ký (POST /register) tối đa từ một IP trong window
+    registration:
+      max-per-ip: 10
+      window: 1h
+    password:
+      # Từ chối mật khẩu mới nằm trong danh sách bị lộ (Pwned Passwords, chỉ gửi 5 ký tự đầu SHA-1);
+      # dịch vụ lỗi/timeout thì cho qua và ghi WARN
+      breach-check-enabled: ${PASSWORD_BREACH_CHECK_ENABLED:true}
   notification:
     admin-email: ${ADMIN_NOTIFY_EMAIL:admin@example.com}
     slack:
@@ -69,5 +313,6 @@ app:
     mail:
       enabled: ${MAIL_NOTIFY_ENABLED:true}
     statistics:
-      cron: ${ORDER_STATS_CRON:0 0 23 L * *} # 23h ngày cuối tháng
-      zone: Asia/Ho_Chi_Minh
+      # 00:05 ngày 1, báo cáo tháng vừa kết thúc; theo múi giờ JVM (TZ/APP_TZ). Không khai báo zone riêng: OrderStatisticsScheduler tính
+      # tháng bằng YearMonth.now() (múi giờ JVM), cron phải chạy cùng múi giờ đó thì mới lấy đúng tháng.
+      cron: ${ORDER_STATS_CRON:0 5 0 1 * *}

@@ -8,8 +8,12 @@ import com.huuhv.foodsndrinks.entity.User;
 import com.huuhv.foodsndrinks.enums.AuthProvider;
 import com.huuhv.foodsndrinks.enums.Role;
 import com.huuhv.foodsndrinks.exception.DuplicateResourceException;
+import com.huuhv.foodsndrinks.exception.OAuthEmailConflictException;
 import com.huuhv.foodsndrinks.exception.ResourceNotFoundException;
 import com.huuhv.foodsndrinks.repository.UserRepository;
+import com.huuhv.foodsndrinks.service.audit.AuditLogService;
+import com.huuhv.foodsndrinks.service.security.LoginAttemptService;
+import com.huuhv.foodsndrinks.service.security.UserSessionService;
 import com.huuhv.foodsndrinks.utils.SlugUtils;
 import jakarta.transaction.Transactional;
 import lombok.RequiredArgsConstructor;
@@ -19,7 +23,9 @@ import org.springframework.data.domain.PageRequest;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 
+import java.time.Instant;
 import java.util.Locale;
+import java.util.Objects;
 
 @Service
 @Slf4j
@@ -28,6 +34,9 @@ public class UserService {
 
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
+    private final AuditLogService auditLogService;
+    private final LoginAttemptService loginAttemptService;
+    private final UserSessionService userSessionService;
 
     // -------------------------------------------------------
     // Existence checks (used by registration)
@@ -63,26 +72,42 @@ public class UserService {
 
     /**
      * Resolves the local {@link User} behind an OAuth2 identity, creating one on first login.
-     * Match order: (provider, providerId) first, then by email (lets a Google/Facebook login
-     * attach to an existing account that shares the same — provider-verified — email).
+     * Match order: (provider, providerId) first, then by email — but only when linking cannot hand an account to
+     * someone else (pre-account takeover):
+     * <ul>
+     *   <li>the provider must vouch for the email ({@code emailVerified}); and</li>
+     *   <li>the existing account must have no password, i.e. it was itself created by an OAuth login. Local sign-up does
+     *       not verify email, so an account with a password may have been registered by an attacker with the victim's
+     *       email beforehand — linking would let the attacker keep signing in with that password.</li>
+     * </ul>
+     * Otherwise {@link OAuthEmailConflictException}. An unverified email is never stored on a new account (a placeholder
+     * is used) so it cannot squat the address or be linked to later.
      *
-     * @param email    provider-supplied email; null when the provider doesn't expose one (e.g. Twitter)
-     * @param fullName provider-supplied display name; falls back to a generic label if blank
-     * @param avatarUrl provider-supplied profile picture URL, or null
+     * @param email         provider-supplied email; null when the provider doesn't expose one (e.g. Twitter)
+     * @param emailVerified whether the provider asserts the user controls {@code email}
+     * @param fullName      provider-supplied display name; falls back to a generic label if blank
+     * @param avatarUrl     provider-supplied profile picture URL, or null
+     * @throws OAuthEmailConflictException if {@code email} belongs to an account that must not be linked
      */
     @Transactional
-    public User provisionOAuthUser(AuthProvider provider, String providerId, String email, String fullName, String avatarUrl) {
+    public User provisionOAuthUser(AuthProvider provider, String providerId, String email, boolean emailVerified,
+                                   String fullName, String avatarUrl) {
         User existing = userRepository.findByAuthProviderAndProviderId(provider, providerId).orElse(null);
         if (existing != null) return existing;
 
         if (!blank(email)) {
             User byEmail = userRepository.findByEmail(email).orElse(null);
-            if (byEmail != null) return byEmail;
+            if (byEmail != null) {
+                if (!emailVerified || !blank(byEmail.getPassword())) {
+                    throw new OAuthEmailConflictException(byEmail.getUsername());
+                }
+                return byEmail;
+            }
         }
 
         User user = new User();
         user.setUsername(generateUniqueUsername(fullName, provider, providerId));
-        user.setEmail(!blank(email) ? email : placeholderEmail(provider, providerId));
+        user.setEmail(!blank(email) && emailVerified ? email : placeholderEmail(provider, providerId));
         user.setFullName(!blank(fullName) ? fullName : "Người dùng " + provider.name());
         user.setAvatarUrl(avatarUrl);
         user.setRole(Role.ROLE_USER);
@@ -131,8 +156,16 @@ public class UserService {
         return dto;
     }
 
+    /**
+     * Đổi mật khẩu thì MỌI session khác của tài khoản bị xoá khỏi kho session, trước commit và một lần nữa sau commit
+     * ({@link UserSessionService#revokeSessionsOnPasswordChange}). Người gọi đổi id của session hiện tại SAU khi method
+     * trả về ({@code PasswordChangeSessionHandler}) — đổi trước thì kho chưa biết id mới và session hiện tại cũng bị xoá.
+     *
+     * @param currentSessionId session HTTP của chính request đổi mật khẩu — được giữ lại; {@code null} nếu không có
+     * @return {@code true} nếu lần cập nhật này có đổi mật khẩu
+     */
     @Transactional
-    public void updateProfile(Long id, ProfileUpdateReqDto dto) {
+    public boolean updateProfile(Long id, ProfileUpdateReqDto dto, String currentSessionId) {
         User user = findById(id);
 
         if (userRepository.existsByEmailAndIdNot(dto.getEmail(), id)) {
@@ -142,24 +175,43 @@ public class UserService {
             throw new DuplicateResourceException("Số điện thoại đã được sử dụng bởi tài khoản khác!");
         }
 
-        if (!blank(dto.getNewPassword())) {
-            if (dto.getNewPassword().length() < 6 || dto.getNewPassword().length() > 32) {
-                throw new IllegalArgumentException("Mật khẩu mới phải từ 6 đến 32 ký tự.");
-            }
-            if (blank(dto.getCurrentPassword()) || !passwordEncoder.matches(dto.getCurrentPassword(), user.getPassword())) {
+        boolean emailChanged = !Objects.equals(user.getEmail(), dto.getEmail());
+        boolean passwordChanged = !blank(dto.getNewPassword());
+        if (passwordChanged) {
+            // Độ dài/mật khẩu bị lộ: @ValidPassword trên ProfileUpdateReqDto (PasswordPolicy), đã chạy ở controller
+            if (blank(dto.getCurrentPassword())) {
                 throw new IllegalArgumentException("Mật khẩu hiện tại không đúng!");
             }
+            // Giới hạn số lần thử như đăng nhập: ai chiếm được session không được đoán mật khẩu hiện tại vô hạn lần
+            loginAttemptService.beginPasswordChange(id);
+            if (!passwordEncoder.matches(dto.getCurrentPassword(), user.getPassword())) {
+                // Sai mật khẩu hiện tại lặp lại = dấu hiệu dò mật khẩu bằng session bị chiếm → ghi audit ngay
+                auditLogService.passwordChangeFailed(id, user.getUsername(), "WRONG_CURRENT_PASSWORD");
+                loginAttemptService.passwordChangeFailed(id, user.getUsername());
+                throw new IllegalArgumentException("Mật khẩu hiện tại không đúng!");
+            }
+            loginAttemptService.passwordChangeSucceeded(id);
             if (!dto.getNewPassword().equals(dto.getConfirmNewPassword())) {
                 throw new IllegalArgumentException("Mật khẩu xác nhận mới không khớp!");
             }
             user.setPassword(passwordEncoder.encode(dto.getNewPassword()));
+            user.setPasswordChangedAt(Instant.now());
         }
 
         user.setFullName(dto.getFullName());
         user.setEmail(dto.getEmail());
         user.setPhone(dto.getPhone());
-        userRepository.save(user);
+        // Flush: lỗi ràng buộc DB (UNIQUE email/phone) nổ ở đây, TRƯỚC khi xoá session (kho session commit riêng)
+        userRepository.saveAndFlush(user);
         log.info("User #{} updated own profile", id);
+        if (passwordChanged) {
+            userSessionService.revokeSessionsOnPasswordChange(user.getUsername(), currentSessionId);
+            auditLogService.passwordChanged(id, user.getUsername());
+        }
+        if (emailChanged) {
+            auditLogService.userEmailChanged(id, user.getUsername());
+        }
+        return passwordChanged;
     }
 
     // -------------------------------------------------------
@@ -203,8 +255,17 @@ public class UserService {
     // Admin: Update
     // -------------------------------------------------------
 
+    /**
+     * Admin sửa tài khoản. Đặt lại mật khẩu thì MỌI session của tài khoản đó bị xoá (trước và sau commit — như
+     * {@link #updateProfile}), trừ {@code currentSessionId}: session của admin đang thao tác chỉ thuộc tài khoản đó khi admin
+     * đặt lại mật khẩu của chính mình — được giữ như khi tự đổi ở trang hồ sơ (xoá luôn session của chính request đang
+     * chạy thì admin bị đăng xuất ngay sau khi bấm Lưu, flash message "thành công" cũng mất theo).
+     *
+     * @param currentSessionId session HTTP của request admin, {@code null} nếu không có
+     * @return {@code true} nếu lần cập nhật này đặt lại mật khẩu
+     */
     @Transactional
-    public void updateUser(Long id, UserEditReqDto dto) {
+    public boolean updateUser(Long id, UserEditReqDto dto, String currentSessionId) {
         User user = findById(id);
 
         if (userRepository.existsByEmailAndIdNot(dto.getEmail(), id)) {
@@ -214,18 +275,42 @@ public class UserService {
             throw new DuplicateResourceException("Số điện thoại đã được sử dụng bởi tài khoản khác!");
         }
 
+        Role oldRole = user.getRole();
+        boolean emailChanged = !Objects.equals(user.getEmail(), dto.getEmail());
+        boolean wasActive = Boolean.TRUE.equals(user.getIsActive());
+        boolean active = Boolean.TRUE.equals(dto.getIsActive());
+        boolean passwordReset = dto.getNewPassword() != null && !dto.getNewPassword().isBlank();
+
         user.setFullName(dto.getFullName());
         user.setEmail(dto.getEmail());
         user.setPhone(dto.getPhone());
         user.setRole(dto.getRole());
-        user.setIsActive(dto.getIsActive() != null && dto.getIsActive());
+        user.setIsActive(active);
 
-        if (dto.getNewPassword() != null && !dto.getNewPassword().isBlank()) {
+        if (passwordReset) {
             user.setPassword(passwordEncoder.encode(dto.getNewPassword()));
+            user.setPasswordChangedAt(Instant.now());
         }
 
-        userRepository.save(user);
+        userRepository.saveAndFlush(user);
         log.info("Admin updated user #{}: {}", id, user.getUsername());
+        if (passwordReset) {
+            userSessionService.revokeSessionsOnPasswordChange(user.getUsername(), currentSessionId);
+        }
+
+        if (oldRole != dto.getRole()) {
+            auditLogService.userRoleChanged(id, user.getUsername(), oldRole, dto.getRole());
+        }
+        if (wasActive != active) {
+            auditLogService.userActiveChanged(id, user.getUsername(), active);
+        }
+        if (passwordReset) {
+            auditLogService.userPasswordReset(id, user.getUsername());
+        }
+        if (emailChanged) {
+            auditLogService.userEmailChanged(id, user.getUsername());
+        }
+        return passwordReset;
     }
 
     // -------------------------------------------------------
@@ -235,8 +320,10 @@ public class UserService {
     @Transactional
     public void toggleActive(Long id) {
         User user = findById(id);
-        user.setIsActive(!Boolean.TRUE.equals(user.getIsActive()));
+        boolean active = !Boolean.TRUE.equals(user.getIsActive());
+        user.setIsActive(active);
         userRepository.save(user);
+        auditLogService.userActiveChanged(id, user.getUsername(), active);
     }
 
     // -------------------------------------------------------
