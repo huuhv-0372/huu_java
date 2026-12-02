@@ -10,6 +10,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -206,6 +207,6 @@ class DashboardChartCacheTest {
 
     private static DashboardChartResDto charts(long completed) {
         return new DashboardChartResDto(List.of("T11"), List.of(), List.of("Hoàn thành"), List.of(completed),
-                List.of(), List.of(), 0L);
+                List.of(), List.of(), 0L, BigDecimal.ZERO, completed);
     }
 }

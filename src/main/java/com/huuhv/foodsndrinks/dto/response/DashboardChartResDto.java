@@ -16,6 +16,9 @@ import java.util.List;
  * @param topProductQuantities số lượng đã bán (cùng thứ tự với {@code topProductLabels})
  * @param activeOrders         KPI "Đơn đang xử lý" = Chờ xác nhận + Đang xử lý, tính từ cùng kết quả đếm với
  *                             {@code statusCounts} (luôn khớp biểu đồ trạng thái)
+ * @param totalRevenue         KPI "Doanh thu" = tổng tiền mọi đơn hoàn thành (cùng truy vấn với trang SSR), đổi khi một
+ *                             đơn chuyển sang/khỏi trạng thái hoàn thành
+ * @param completedOrders      số đơn hoàn thành dưới KPI "Doanh thu", tính từ cùng kết quả đếm với {@code statusCounts}
  */
 public record DashboardChartResDto(
         List<String> monthLabels,
@@ -24,5 +27,7 @@ public record DashboardChartResDto(
         List<Long> statusCounts,
         List<String> topProductLabels,
         List<Long> topProductQuantities,
-        long activeOrders) {
+        long activeOrders,
+        BigDecimal totalRevenue,
+        long completedOrders) {
 }

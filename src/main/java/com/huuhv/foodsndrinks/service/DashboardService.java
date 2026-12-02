@@ -108,9 +108,10 @@ public class DashboardService {
 
     /**
      * Dữ liệu 3 biểu đồ (doanh thu: một câu SUM theo index {@code ordered_at} cho mỗi tháng; trạng thái và top sản phẩm:
-     * mỗi biểu đồ một câu gom nhóm — tất cả trong một transaction read-only) + KPI "Đơn đang xử lý" (suy ra từ kết quả đếm
-     * theo trạng thái, không thêm query) — cho {@code dashboard.js} lúc tải trang và mỗi lần cập nhật realtime. Các KPI khác
-     * và bảng đơn gần đây không tính lại. Luôn đọc lại từ DB: dashboard ở mọi instance hội tụ cùng số liệu, client không
+     * mỗi biểu đồ một câu gom nhóm — tất cả trong một transaction read-only) + KPI "Đơn đang xử lý" và số đơn hoàn thành
+     * (suy ra từ kết quả đếm theo trạng thái, không thêm query) + KPI "Doanh thu" (một câu SUM, cùng truy vấn với trang SSR;
+     * cùng transaction nên khớp số đơn hoàn thành) — cho {@code dashboard.js} lúc tải trang và mỗi lần cập nhật realtime.
+     * Các KPI khác (sản phẩm, người dùng) và bảng đơn gần đây không tính lại. Luôn đọc lại từ DB: dashboard ở mọi instance hội tụ cùng số liệu, client không
      * cộng dồn từ sự kiện.
      */
     @Transactional(readOnly = true)
@@ -131,7 +132,9 @@ public class DashboardService {
                 List.copyOf(statusCounts.values()),
                 List.copyOf(topLabels),
                 List.copyOf(topQuantities),
-                activeOrders(counts));
+                activeOrders(counts),
+                orderRepository.sumCompletedRevenue(),
+                counts.get(OrderStatus.COMPLETED));
     }
 
     /** KPI "Đơn đang xử lý": Chờ xác nhận + Đang xử lý — một công thức cho trang SSR và JSON realtime. */

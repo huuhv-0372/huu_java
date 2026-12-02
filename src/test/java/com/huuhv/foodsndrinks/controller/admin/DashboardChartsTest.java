@@ -71,7 +71,10 @@ class DashboardChartsTest {
                 .andExpect(jsonPath("$.topProductLabels", hasSize(lessThanOrEqualTo(5))))
                 .andExpect(jsonPath("$.topProductQuantities", hasSize(lessThanOrEqualTo(5))))
                 // KPI "Đơn đang xử lý" cập nhật realtime cùng biểu đồ
-                .andExpect(jsonPath("$.activeOrders", greaterThanOrEqualTo(0)));
+                .andExpect(jsonPath("$.activeOrders", greaterThanOrEqualTo(0)))
+                // KPI "Doanh thu" + số đơn hoàn thành cũng cập nhật realtime (đổi khi đơn sang/khỏi hoàn thành)
+                .andExpect(jsonPath("$.totalRevenue").isNumber())
+                .andExpect(jsonPath("$.completedOrders", greaterThanOrEqualTo(0)));
     }
 
     @Test
@@ -97,7 +100,7 @@ class DashboardChartsTest {
         assertThat(html)
                 .contains("data-charts-url=\"/admin/dashboard/charts\"")
                 .contains("id=\"revenueChart\"", "id=\"statusChart\"", "id=\"topProductsChart\"", "id=\"statusCountList\"")
-                .contains("data-dashboard-active-orders")
+                .contains("data-dashboard-active-orders", "data-dashboard-revenue", "data-dashboard-completed-orders")
                 // Chart.js → realtime (layout, phát sự kiện) → dashboard.js (nghe sự kiện, tải lại biểu đồ)
                 .containsSubsequence("/js/admin/realtime.js", "/chart.js/", "/js/admin/dashboard.js");
     }

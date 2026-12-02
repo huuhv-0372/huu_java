@@ -83,6 +83,9 @@ class AdminControllerTest {
                 .andExpect(view().name("admin/dashboard"))
                 .andExpect(content().string(containsString("2.540.000 đ")))
                 .andExpect(content().string(containsString("≈ 1,234.50 USD")))
+                // tỷ giá đang hiển thị → dashboard.js tính lại USD khi doanh thu đổi realtime
+                .andExpect(content().string(containsString("data-rate=\"25400.123456\"")))
+                .andExpect(content().string(containsString("data-currency=\"USD\"")))
                 .andExpect(content().string(containsString("Tỷ giá 1 USD = 25.400 đ, lấy lúc 09:05 28/11")))
                 .andExpect(content().string(not(containsString("Không lấy được tỷ giá"))));
     }

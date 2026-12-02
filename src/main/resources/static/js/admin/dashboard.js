@@ -11,7 +11,11 @@
 // - Mỗi canvas chỉ tạo Chart 1 lần, các lần sau gán data rồi update(). Lỗi tải giữ nguyên biểu đồ đang có và hiện thông
 //   báo; lần tải sau thành công thì ẩn đi.
 // - KPI "Đơn đang xử lý" ([data-dashboard-active-orders], render sẵn bởi server) cập nhật từ activeOrders của cùng JSON —
-//   cùng kết quả đếm với biểu đồ trạng thái nên hai chỗ luôn khớp. Các KPI khác, bảng đơn gần đây không realtime.
+//   cùng kết quả đếm với biểu đồ trạng thái nên hai chỗ luôn khớp.
+// - KPI "Doanh thu" ([data-dashboard-revenue]) + số đơn hoàn thành ([data-dashboard-completed-orders]) cập nhật từ
+//   totalRevenue/completedOrders — đổi khi admin chuyển đơn sang/khỏi "Hoàn thành". Dòng quy đổi USD ([data-revenue-usd],
+//   chỉ có khi trang render được tỷ giá) tính lại bằng đúng tỷ giá đang hiển thị (data-rate) để khớp dòng "Tỷ giá …".
+//   Định dạng số giống #numbers.formatDecimal của trang SSR. Thẻ sản phẩm, người dùng, bảng đơn gần đây không realtime.
 (function () {
     "use strict";
 
@@ -28,6 +32,9 @@
     const statusList = document.getElementById("statusCountList");
     const errorBox = document.getElementById("dashboardChartsError");
     const activeOrders = document.querySelector("[data-dashboard-active-orders]");
+    const revenue = document.querySelector("[data-dashboard-revenue]");
+    const revenueUsd = document.querySelector("[data-revenue-usd]");
+    const completedOrders = document.querySelector("[data-dashboard-completed-orders]");
     if (!container || !container.dataset.chartsUrl || !revenueCanvas || !statusCanvas || !topCanvas
             || typeof Chart === "undefined") {
         return;
@@ -166,6 +173,50 @@
         }
     }
 
+    function isCount(value) {
+        return Number.isSafeInteger(value) && value >= 0;
+    }
+
+    function isAmount(value) {
+        return typeof value === "number" && Number.isFinite(value) && value >= 0;
+    }
+
+    function groupThousands(digits, separator) {
+        return digits.replace(/\B(?=(\d{3})+(?!\d))/g, separator);
+    }
+
+    // Như #numbers.formatDecimal(x, 1, 'POINT', 0, 'COMMA') của dashboard.html: làm tròn tới đồng (HALF_EVEN như
+    // DecimalFormat), nhóm nghìn bằng dấu chấm — "1.234.567 đ"
+    function formatVnd(amount) {
+        const whole = Math.floor(amount);
+        const fraction = amount - whole;
+        const rounded = fraction > 0.5 || (fraction === 0.5 && whole % 2 === 1) ? whole + 1 : whole;
+        return groupThousands(String(rounded), ".") + " đ";
+    }
+
+    // Như ExchangeRateService.convertFromVnd (chia, làm tròn HALF_UP 2 chữ số) + formatDecimal(x, 1, 'COMMA', 2, 'POINT')
+    // — "≈ 1,234.50 USD"
+    function formatConverted(amountVnd, rate, currency) {
+        const cents = Math.round(amountVnd / rate * 100);
+        const whole = Math.floor(cents / 100);
+        const fraction = String(cents % 100).padStart(2, "0");
+        return "≈ " + groupThousands(String(whole), ",") + "." + fraction + " " + currency;
+    }
+
+    function renderRevenue(data) {
+        if (revenue && isAmount(data.totalRevenue)) {
+            revenue.textContent = formatVnd(data.totalRevenue);
+            const rate = revenueUsd ? Number(revenueUsd.dataset.rate) : NaN;
+            const currency = revenueUsd ? revenueUsd.dataset.currency : "";
+            if (Number.isFinite(rate) && rate > 0 && /^[A-Z]{3}$/.test(currency || "")) {
+                revenueUsd.textContent = formatConverted(data.totalRevenue, rate, currency);
+            }
+        }
+        if (completedOrders && isCount(data.completedOrders)) {
+            completedOrders.textContent = String(data.completedOrders);
+        }
+    }
+
     function isPairOfArrays(labels, values) {
         return Array.isArray(labels) && Array.isArray(values) && labels.length === values.length;
     }
@@ -182,9 +233,10 @@
         renderTopProducts(data.topProductLabels, data.topProductQuantities);
         // Field thêm sau (hợp đồng JSON chỉ thêm field): JSON của instance cũ không có nó trong lúc rolling deploy →
         // giữ số đang hiện, không chặn phần biểu đồ
-        if (activeOrders && Number.isSafeInteger(data.activeOrders) && data.activeOrders >= 0) {
+        if (activeOrders && isCount(data.activeOrders)) {
             activeOrders.textContent = String(data.activeOrders);
         }
+        renderRevenue(data);
     }
 
     function load() {

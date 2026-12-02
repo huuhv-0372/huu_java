@@ -208,6 +208,8 @@ class DashboardServiceTest {
                 new Object[]{OrderStatus.PROCESSING, 3L},
                 new Object[]{OrderStatus.COMPLETED, 7L}));
 
+        when(orderRepository.sumCompletedRevenue()).thenReturn(new BigDecimal("1250000.50"));
+
         DashboardChartResDto charts = dashboardService.getChartData();
 
         // 6 tháng, tháng không có dữ liệu = 0, tháng hiện tại ở cuối
@@ -231,6 +233,10 @@ class DashboardServiceTest {
         assertThat(charts.statusCounts()).containsExactly(2L, 3L, 7L, 0L);
         // KPI "Đơn đang xử lý" realtime: Chờ xác nhận + Đang xử lý, từ cùng một lần đếm (không thêm query)
         assertThat(charts.activeOrders()).isEqualTo(5L);
+        // KPI "Doanh thu" realtime: tổng mọi đơn hoàn thành (cùng truy vấn với trang SSR) + số đơn hoàn thành từ cùng lần đếm
+        assertThat(charts.totalRevenue()).isEqualByComparingTo("1250000.50");
+        assertThat(charts.completedOrders()).isEqualTo(7L);
+        verify(orderRepository, times(1)).sumCompletedRevenue();
         verify(orderRepository, times(1)).countGroupByStatus();
         assertThat(charts.topProductLabels()).isEmpty();
         assertThat(charts.topProductQuantities()).isEmpty();

@@ -23,7 +23,10 @@
                     </div>
                     <div>
                         <div class="text-muted small">Doanh thu</div>
-                        <div class="fw-bold fs-5 text-success"
+                        <!--/* Doanh thu, số USD quy đổi và số đơn hoàn thành cập nhật realtime bởi dashboard.js (totalRevenue,
+                               completedOrders trong JSON biểu đồ). USD tính lại phía trình duyệt bằng đúng tỷ giá đang hiển
+                               thị (data-rate) để con số luôn khớp dòng "Tỷ giá …" bên dưới. */-->
+                        <div class="fw-bold fs-5 text-success" data-dashboard-revenue
                              th:text="${#numbers.formatDecimal(stats.totalRevenue, 1, 'POINT', 0, 'COMMA') + ' đ'}">
                         </div>
                         <!--/* Quy đổi USD theo tỷ giá của dịch vụ SOAP (service/soap/ExchangeRateService). Chỉ hiện khi tính năng
@@ -31,6 +34,7 @@
                                (Chú thích kiểu parser-level của Thymeleaf: không xuất ra HTML.) */-->
                         <th:block th:if="${exchangeRateEnabled}">
                             <div class="small text-success" th:if="${revenueUsd != null}" data-revenue-usd
+                                 th:data-rate="${revenueUsd.rate.toPlainString()}" th:data-currency="${revenueUsd.currency}"
                                  th:text="${'≈ ' + #numbers.formatDecimal(revenueUsd.amount, 1, 'COMMA', 2, 'POINT') + ' ' + revenueUsd.currency}">
                             </div>
                             <div class="text-muted" style="font-size:0.75rem" th:if="${revenueUsd != null}" data-exchange-rate
@@ -39,8 +43,8 @@
                             <div class="text-muted" style="font-size:0.75rem" th:if="${revenueUsd == null}"
                                  data-exchange-rate-unavailable>Không lấy được tỷ giá</div>
                         </th:block>
-                        <div class="text-muted" style="font-size:0.75rem"
-                             th:text="${stats.totalCompletedOrders + ' đơn hoàn thành'}">
+                        <div class="text-muted" style="font-size:0.75rem">
+                            <span data-dashboard-completed-orders th:text="${stats.totalCompletedOrders}">0</span> đơn hoàn thành
                         </div>
                     </div>
                 </div>
